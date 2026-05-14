@@ -10,7 +10,9 @@ esp-println   = { version = "0.17.0", features = ["esp32c5"] }
 esp-alloc     = { version = "0.10.0" }
 # esp-wifi was renamed to esp-radio upstream; esp-radio 0.18.0 is the first
 # crates.io release with esp32c5 support.
-esp-radio     = { version = "0.18.0", features = ["esp32c5", "wifi"] }
+esp-radio     = { version = "0.18.0", features = ["esp32c5", "wifi", "unstable"] }
+# esp-radio 0.18+ requires a preemptive scheduler to be started before radio init.
+esp-rtos      = { version = "0.3.0",  features = ["esp32c5", "esp-radio", "esp-alloc"] }
 
 [profile.release]
 opt-level = "s"
