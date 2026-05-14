@@ -4,9 +4,13 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-esp-hal = { version = "0.22.0", features = ["esp32c5"] }
-esp-backtrace = { version = "0.14.0", features = ["esp32c5", "exception-handler", "panic-handler", "println"] }
-esp-println = { version = "0.12.0", features = ["esp32c5"] }
+esp-hal       = { version = "1.1.1",  features = ["esp32c5", "unstable"] }
+esp-backtrace = { version = "0.19.0", features = ["esp32c5", "panic-handler", "println"] }
+esp-println   = { version = "0.17.0", features = ["esp32c5"] }
+esp-alloc     = { version = "0.10.0" }
+# esp-wifi was renamed to esp-radio upstream; esp-radio 0.18.0 is the first
+# crates.io release with esp32c5 support.
+esp-radio     = { version = "0.18.0", features = ["esp32c5", "wifi"] }
 
 [profile.release]
 opt-level = "s"
