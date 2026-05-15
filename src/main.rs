@@ -3,66 +3,123 @@
 
 extern crate alloc;
 
+use embassy_executor::Spawner;
+use embassy_time::{Duration, Timer};
 use esp_backtrace as _;
 use esp_hal::{
-    delay::Delay,
     efuse,
     interrupt::software::SoftwareInterruptControl,
     timer::timg::TimerGroup,
 };
 use esp_println::println;
-use esp_radio::wifi::{Config, ControllerConfig, ap::AccessPointConfig, sta::StationConfig};
+use esp_radio::wifi::{
+    Config, ControllerConfig, WifiController,
+    ap::AccessPointConfig,
+    event::{EventInfo, EventSubscriber, MessageResult},
+    sta::StationConfig,
+};
+use static_cell::StaticCell;
 
 /// Role assignment for an ESP32-C5 RTLS node.
 ///
-/// We deliberately avoid eFuse user-data writes for role configuration —
-/// every device already carries a unique factory MAC, so we derive the role
-/// from a low byte of that MAC. The exact predicate is a placeholder until
-/// we provision real anchor MACs.
+/// We derive the role from the parity of the last MAC byte so a pair of
+/// flashed boards self-assign opposite roles without per-device provisioning.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum NodeRole {
-    /// FTM responder running as a soft-AP. Stays put, advertises itself.
+    /// FTM responder running as a soft-AP.
     Anchor,
-    /// FTM initiator running as a station. Walks the floor, asks anchors for distance.
+    /// FTM initiator running as a station.
     Tracker,
 }
 
 /// Hard-coded SSID used by the Anchor's soft-AP and looked up by the Tracker.
-/// Will be moved to a const-eval config crate once we have more than one site.
 const RTLS_SSID: &str = "rtls-anchor";
 
-/// Entry point for the ESP32-C5 RTLS (Real-Time Location System) node.
+/// Placeholder responder MAC — Milestone 1 replaces this with a real peer
+/// (likely discovered via scan or static provisioning at build time).
+const PLACEHOLDER_PEER_MAC: [u8; 6] = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF];
+
+/// Drain `FineTimingMeasurementReport` events from the Wi-Fi pubsub channel.
 ///
-/// At boot we read the factory MAC, derive the node's role (Anchor vs
-/// Tracker), and bring up Wi-Fi in the matching mode:
-///   * Anchor → soft-AP with `ftm_responder = true` (vendored patch)
-///   * Tracker → station that subscribes to FTM-report events and triggers
-///     `initiate_ftm` (also vendored) on a heartbeat.
+/// Owns the subscriber outright (its `'static` lifetime comes from our
+/// vendored patch to `WifiController::subscribe`). Other events are ignored
+/// silently — wire a real dispatcher here once we care about more than FTM.
+#[embassy_executor::task]
+async fn ftm_event_handler(mut sub: EventSubscriber<'static>) {
+    loop {
+        match sub.next_event().await {
+            MessageResult::Message(EventInfo::FineTimingMeasurementReport {
+                peer_mac,
+                status,
+                dist_est,
+                ..
+            }) => {
+                println!(
+                    "[FTM] peer={:02X?} status={} dist_est={} cm",
+                    peer_mac, status, dist_est
+                );
+            }
+            MessageResult::Message(_) => {} // other Wi-Fi events — ignore for now
+            MessageResult::Lagged(n) => {
+                println!("[FTM] subscriber lagged by {} events", n)
+            }
+        }
+    }
+}
+
+/// Tracker-only loop: trigger an FTM session against the placeholder peer
+/// every two seconds. Results land asynchronously in `ftm_event_handler`.
 ///
-/// `esp-rtos` is started before the radio because `esp-radio 0.18` requires
-/// a preemptive scheduler to host the Wi-Fi/PHY tasks.
+/// Owns `&'static mut WifiController` because `initiate_ftm` is `&mut self`
+/// and embassy tasks require `'static` borrows; sharing with other tasks
+/// would need an `embassy_sync::mutex::Mutex<...>`, but right now this is
+/// the only writer.
+#[embassy_executor::task]
+async fn tracker_loop(controller: &'static mut WifiController<'static>) {
+    loop {
+        match controller.initiate_ftm(&PLACEHOLDER_PEER_MAC) {
+            Ok(()) => println!(
+                "[Tracker] FTM session initiated against {:02X?}",
+                PLACEHOLDER_PEER_MAC
+            ),
+            Err(e) => println!("[Tracker] FTM initiation FAILED: {:?}", e),
+        }
+        Timer::after(Duration::from_secs(2)).await;
+    }
+}
+
+/// Entry point for the ESP32-C5 RTLS node.
+///
+/// Boot flow:
+///   1. Initialize peripherals, heap, factory MAC → derive parity-based role.
+///   2. Start the esp-rtos scheduler (required by esp-radio).
+///   3. Bring up Wi-Fi already configured for the chosen role.
+///   4. Subscribe to events and hand the subscriber to `ftm_event_handler`.
+///   5. Spawn `tracker_loop` only on Tracker nodes; Anchors just keep the
+///      AP advertising via the running scheduler.
+///
+/// `esp-rtos`'s embassy integration is the host: it owns the time driver
+/// and the thread-mode executor. `#[embassy_executor::main]` is *not* used
+/// because the macro hard-codes the upstream `embassy_executor::Executor`
+/// rather than `esp_rtos::embassy::Executor`.
 #[esp_hal::main]
 fn main() -> ! {
     let peripherals = esp_hal::init(esp_hal::Config::default());
 
-    // Heap is required by esp-radio (Wi-Fi/BT driver allocations).
     esp_alloc::heap_allocator!(size: 72 * 1024);
 
     println!("Hello from TensorCollapse ESP32-C5 RTLS Node!");
     println!("Hardware & Allocator initialized.");
 
-    // Read the factory MAC and derive a role. The byte predicate is a
-    // placeholder — replace with a real provisioning rule once anchor MACs
-    // are catalogued.
     let mac_addr = efuse::base_mac_address();
     let mac = mac_addr.as_bytes();
     println!("Device MAC: {:02X?}", mac);
-    let role = if mac[5] == 0x00 {
+    let role = if mac[5] % 2 == 0 {
         NodeRole::Anchor
     } else {
         NodeRole::Tracker
     };
-    println!("Role: {:?}", role);
+    println!("Role (parity-derived): {:?}", role);
 
     // Start the preemptive scheduler before bringing up the radio.
     let timg0 = TimerGroup::new(peripherals.TIMG0);
@@ -70,9 +127,6 @@ fn main() -> ! {
     esp_rtos::start(timg0.timer0, sw_ints.software_interrupt0);
     println!("esp-rtos scheduler started.");
 
-    // Build a role-specific operation mode up front so the controller starts
-    // already in the right configuration (esp-radio 0.18 auto-starts on
-    // set_config / via the `with_operation_mode` shortcut).
     let mode_config = match role {
         NodeRole::Anchor => Config::AccessPoint(
             AccessPointConfig::default()
@@ -82,7 +136,7 @@ fn main() -> ! {
         NodeRole::Tracker => Config::Station(StationConfig::default().with_ssid(RTLS_SSID)),
     };
 
-    let (mut controller, _interfaces) = match esp_radio::wifi::new(
+    let (controller, _interfaces) = match esp_radio::wifi::new(
         peripherals.WIFI,
         ControllerConfig::default().with_initial_config(mode_config),
     ) {
@@ -96,42 +150,36 @@ fn main() -> ! {
         }
     };
 
-    // Tracker-only: verify event subscription is wired so Milestone 1's
-    // async listener can attach later. We deliberately drop the subscriber
-    // immediately — `EventSubscriber` borrows the controller immutably for
-    // its lifetime (conflicting with the &mut `initiate_ftm` calls below)
-    // and `next_event` is async-only, so an embassy executor is needed to
-    // actually drain `FineTimingMeasurementReport` reports.
-    if role == NodeRole::Tracker {
-        match controller.subscribe() {
-            Ok(_sub) => println!("Event channel subscribe OK (drained on drop)."),
-            Err(e) => println!("Wi-Fi event subscribe FAILED: {:?}", e),
-        }
-    }
+    // Move the controller into a static slot so embassy tasks can hold
+    // `&'static mut` references to it.
+    static WIFI_CONTROLLER: StaticCell<WifiController<'static>> = StaticCell::new();
+    let controller: &'static mut WifiController<'static> = WIFI_CONTROLLER.init(controller);
 
-    // Placeholder responder MAC — Milestone 1 replaces this with whatever we
-    // learn from scan results / static provisioning.
-    let target_mac: [u8; 6] = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF];
+    // Subscribe BEFORE handing the controller off — the subscriber is now
+    // independent (`'static`) so this doesn't borrow `controller` at all,
+    // but doing it here keeps the bootstrap linear.
+    let event_sub = match controller.subscribe() {
+        Ok(sub) => sub,
+        Err(e) => panic!("Wi-Fi event subscribe failed: {:?}", e),
+    };
 
-    let delay = Delay::new();
-    let mut count = 0;
-    loop {
-        match role {
-            NodeRole::Anchor => {
-                println!("[Anchor] Heartbeat {} - advertising FTM responder.", count);
-            }
-            NodeRole::Tracker => {
-                println!(
-                    "[Tracker] Heartbeat {} - initiating FTM against {:02X?}.",
-                    count, target_mac
-                );
-                match controller.initiate_ftm(&target_mac) {
-                    Ok(()) => println!("  FTM session initiated."),
-                    Err(e) => println!("  FTM initiation FAILED: {:?}", e),
-                }
-            }
+    // Hand control to the embassy executor hosted on esp-rtos.
+    static EXECUTOR: StaticCell<esp_rtos::embassy::Executor> = StaticCell::new();
+    let executor = EXECUTOR.init(esp_rtos::embassy::Executor::new());
+    executor.run(|spawner: Spawner| {
+        // embassy-executor 0.10: `#[task]` returns `Result<SpawnToken, _>`
+        // and `Spawner::spawn` takes the token directly (infallible). Any
+        // failure here means the task's static slot is already in use, so
+        // a panic is correct.
+        spawner.spawn(
+            ftm_event_handler(event_sub).expect("spawn ftm_event_handler"),
+        );
+        if role == NodeRole::Tracker {
+            spawner.spawn(
+                tracker_loop(controller).expect("spawn tracker_loop"),
+            );
         }
-        count += 1;
-        delay.delay_millis(1000);
-    }
+        // Anchor has no extra task: esp-rtos keeps the soft-AP +
+        // FTM-responder firmware alive on its own scheduler.
+    })
 }

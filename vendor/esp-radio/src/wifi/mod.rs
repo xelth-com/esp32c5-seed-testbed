@@ -3066,11 +3066,18 @@ ignored."
 
     /// Subscribe to events.
     ///
+    /// LOCAL PATCH (vendor): the returned `EventSubscriber` is widened to
+    /// `'static`. The underlying `EVENT_CHANNEL` is already a `static`, so
+    /// the original `&'a self`-tied lifetime was an artificial constraint
+    /// that conflicted with `&mut self` methods (e.g. `initiate_ftm`) on
+    /// the same controller. Decoupling lets a separate async task own the
+    /// subscriber and drain reports independently.
+    ///
     /// # Errors
     /// This returns [WifiError::Failed] if no more subscriptions are available.
     /// Consider increasing the internal event channel subscriber count in this case.
     #[instability::unstable]
-    pub fn subscribe<'a>(&'a self) -> Result<event::EventSubscriber<'a>, WifiError> {
+    pub fn subscribe(&self) -> Result<event::EventSubscriber<'static>, WifiError> {
         if let Ok(subscriber) = EVENT_CHANNEL.subscriber() {
             return Ok(event::EventSubscriber::new(subscriber));
         }

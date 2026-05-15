@@ -11,8 +11,19 @@ esp-alloc     = { version = "0.10.0" }
 # esp-wifi was renamed to esp-radio upstream; esp-radio 0.18.0 is the first
 # crates.io release with esp32c5 support.
 esp-radio     = { version = "0.18.0", features = ["esp32c5", "wifi", "unstable"] }
-# esp-radio 0.18+ requires a preemptive scheduler to be started before radio init.
-esp-rtos      = { version = "0.3.0",  features = ["esp32c5", "esp-radio", "esp-alloc"] }
+# esp-radio 0.18+ requires a preemptive scheduler. The `embassy` feature on
+# esp-rtos turns it into the host for `embassy-executor` tasks and supplies
+# the embassy-time driver.
+esp-rtos      = { version = "0.3.0",  features = ["esp32c5", "esp-radio", "esp-alloc", "embassy"] }
+
+# Embassy 0.10 / 0.5 are pinned because esp-rtos 0.3.0's `embassy` feature
+# pulls embassy-executor 0.10 and embassy-time-driver 0.2 transitively; using
+# the older 0.7 / 0.4 specified in the task brief would create a duplicate
+# embassy-executor in the tree.
+embassy-executor = { version = "0.10.0", features = ["platform-riscv32"] }
+embassy-time     = { version = "0.5.1" }
+
+static_cell = "2.1.1"
 
 [profile.release]
 opt-level = "s"
