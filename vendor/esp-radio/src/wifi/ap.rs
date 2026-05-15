@@ -59,6 +59,10 @@ pub struct AccessPointConfig {
     /// Time to force deauth the station if the Soft-AccessPoint doesn't receive any data.
     #[builder_lite(unstable)]
     pub(crate) beacon_timeout: u16,
+    /// LOCAL PATCH (vendor): enable the FTM responder role on this AP so peers
+    /// can run 802.11mc Fine Time Measurement sessions against it. Forwarded
+    /// to `wifi_ap_config_t::ftm_responder` in `apply_ap_config`.
+    pub(crate) ftm_responder: bool,
 }
 
 impl AccessPointConfig {
@@ -98,6 +102,7 @@ impl Default for AccessPointConfig {
             max_connections: 255,
             dtim_period: 2,
             beacon_timeout: 300,
+            ftm_responder: false,
         }
     }
 }
@@ -115,6 +120,7 @@ impl fmt::Debug for AccessPointConfig {
             .field("max_connections", &self.max_connections)
             .field("dtim_period", &self.dtim_period)
             .field("beacon_timeout", &self.beacon_timeout)
+            .field("ftm_responder", &self.ftm_responder)
             .finish()
     }
 }

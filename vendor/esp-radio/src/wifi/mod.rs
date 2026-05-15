@@ -3090,7 +3090,9 @@ ignored."
                 max_connection: config.max_connections as u8,
                 beacon_interval: 100,
                 pairwise_cipher: wifi_cipher_type_t_WIFI_CIPHER_TYPE_CCMP,
-                ftm_responder: false,
+                // LOCAL PATCH (vendor): forward AccessPointConfig.ftm_responder
+                // so the IDF AP starts advertising FTM responder capability.
+                ftm_responder: config.ftm_responder,
                 pmf_cfg: wifi_pmf_config_t {
                     capable: true,
                     required: false,
