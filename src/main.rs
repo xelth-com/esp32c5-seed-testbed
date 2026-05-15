@@ -39,27 +39,33 @@ fn main() -> ! {
     esp_rtos::start(timg0.timer0, sw_ints.software_interrupt0);
     println!("esp-rtos scheduler started.");
 
-    // Bring up the Wi-Fi controller. We deliberately ignore the interfaces
-    // for now — the spike's goal is to confirm the init path compiles and
-    // returns success; STA/AP configuration arrives in Milestone 1 once we
-    // know which mode FTM needs.
-    match esp_radio::wifi::new(peripherals.WIFI, Default::default()) {
-        Ok((_controller, _interfaces)) => {
+    // Bring up the Wi-Fi controller. STA/AP configuration arrives in
+    // Milestone 1 once we know which mode FTM needs; we hold the controller
+    // here so we can call our vendored FTM initiator below.
+    let mut controller = match esp_radio::wifi::new(peripherals.WIFI, Default::default()) {
+        Ok((controller, _interfaces)) => {
             println!("Wi-Fi controller initialized OK.");
+            controller
         }
         Err(e) => {
             println!("Wi-Fi controller init FAILED: {:?}", e);
+            panic!("Wi-Fi init failed: {:?}", e);
         }
-    }
+    };
 
-    // TODO: FTM initiator API missing in esp-radio 0.18.0.
-    // The crate exposes FTM *report* events (FineTimingMeasurementReport,
-    // FineTimingMeasurementReportInfo with `dist_est`, `rtt`, `t1`..`t4`) but
-    // there is no public function to start an FTM session and the
-    // WIFI_FTM_INITIATOR / WIFI_FTM_RESPONDER feature flags are commented out
-    // in src/wifi/internal.rs:249-250. Track upstream until either an
-    // initiator API lands or we accept a `wifi-sys` workaround calling
-    // `esp_wifi_ftm_initiate_session` directly.
+    // Spike: trigger one FTM session against a dummy responder MAC. The
+    // result (rtt, dist_est, t1..t4) is delivered asynchronously as a
+    // `FineTimingMeasurementReport` Wi-Fi event — wiring the event listener
+    // is Milestone 1's job once we have a real responder on the bench.
+    //
+    // `initiate_ftm` is provided by our locally vendored esp-radio (see
+    // vendor/esp-radio/src/wifi/mod.rs::WifiController::initiate_ftm); the
+    // upstream 0.18.0 crate does not expose this API.
+    let target_mac: [u8; 6] = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF];
+    match controller.initiate_ftm(&target_mac) {
+        Ok(()) => println!("FTM session initiated against {:02X?}", target_mac),
+        Err(e) => println!("FTM initiation FAILED: {:?}", e),
+    }
 
     let delay = Delay::new();
     let mut count = 0;

@@ -1,34 +1,33 @@
 # Agent Report
 
-## Task: esp32c5-seed-testbed:wifi-ftm-spike
+## Task: esp32c5-seed-testbed:patch-esp-radio-ftm
 
 ### What was done
-- **Toolchain migration:** `rust-toolchain.toml` switched from `nightly` to `stable`. `cargo check --release` for the `riscv32imac-unknown-none-elf` target passes cleanly under stable — confirmed empirically.
-- **CONTEXT.md stub resolved** with the architectural overview the SA provided.
-- **Wi-Fi scaffold landed in `src/main.rs`:** allocator → `TimerGroup::new(peripherals.TIMG0)` → `SoftwareInterruptControl::new(peripherals.SW_INTERRUPT)` → `esp_rtos::start(...)` → `esp_radio::wifi::new(peripherals.WIFI, Default::default())`. The init result is matched and logged; STA/AP config is deliberately deferred to Milestone 1 once we know which mode FTM needs.
-- **TECH_DEBT.md** updated with the precise FTM gap, scheduler requirement, and API-churn risk.
+1. **Surveyed the FFI surface** in `esp-wifi-sys-esp32c5 0.2.0` and confirmed the IDF symbols we need are present:
+   - `wifi_ftm_initiator_cfg_t { resp_mac: [u8;6], channel, frm_count, burst_period, use_get_report_api }` (`src/include.rs:7324`)
+   - `extern "C" fn esp_wifi_ftm_initiate_session(*mut wifi_ftm_initiator_cfg_t) -> esp_err_t` (`src/include.rs:10608`)
+   - Companion `esp_wifi_ftm_end_session()` and `esp_wifi_ftm_resp_set_offset()` are also bound (kept for future use).
+2. **Vendored `esp-radio 0.18.0`** by copying the registry sources to `vendor/esp-radio/`, then dropping `Cargo.lock`/`.cargo-ok` from the copy so cargo treats it as a normal path crate.
+3. **Patched `Cargo.toml`** with `[patch.crates-io] esp-radio = { path = "vendor/esp-radio" }`. Ran `cargo check --release` on the *unmodified* vendored copy first to confirm the patch routing works cleanly (it does — vendored crate rebuilt and the workspace stayed green).
+4. **Modified the vendored crate**:
+   - `vendor/esp-radio/src/wifi/internal.rs:247-258`: uncommented `WIFI_FTM_INITIATOR` (1 << 2) and `WIFI_FTM_RESPONDER` (1 << 3), OR'd them into `WIFI_FEATURE_CAPS` (the static the IDF driver reads to gate FTM machinery).
+   - `vendor/esp-radio/src/wifi/mod.rs:2335`: added a new public method on `WifiController`:
+     ```rust
+     #[instability::unstable]
+     pub fn initiate_ftm(&mut self, peer_mac: &[u8; 6]) -> Result<(), WifiError>
+     ```
+     The method builds a `wifi_ftm_initiator_cfg_t`, leaves `channel`/`frm_count`/`burst_period` at `0` (IDF "no preference"), sets `use_get_report_api = false` so the result is delivered via the existing `FineTimingMeasurementReport` event, and hands the struct to `esp_wifi_ftm_initiate_session` wrapped in the crate's `esp_wifi_result!` macro for proper `WifiError` mapping.
+5. **Wired it up in `src/main.rs`**: replaced the prior `TODO` block with a call to `controller.initiate_ftm(&[0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF])` and a match on the result. The Wi-Fi `match` was refactored to retain `controller` for this call (previously it was discarded as `_controller`).
+6. **TECH_DEBT.md** updated to record the vendored-fork debt (small diff, well-localized, but ours to maintain on each upstream bump).
+7. **Zero-Broken-Windows:** `cargo check --release` for `riscv32imac-unknown-none-elf` finishes in <1s incremental, no errors and no warnings introduced by the patch.
 
-### FTM API spike — findings
-Investigated `esp-radio 0.18.0` source directly (`~/.cargo/registry/src/.../esp-radio-0.18.0`):
+### Issues / Implementation notes
+- The compiler initially rejected `crate::sys::wifi_ftm_initiator_cfg_t` — the bindgen symbols actually live in the `include` submodule of `esp-wifi-sys-esp32c5`, so the working path is `crate::sys::include::wifi_ftm_initiator_cfg_t` / `crate::sys::include::esp_wifi_ftm_initiate_session`. Fixed and recorded inline.
+- **Compile-only verification.** `cargo check` passes, but the call sequence has *not* been exercised on real hardware. The IDF driver typically wants the controller in STA mode with a valid channel/peer context before `esp_wifi_ftm_initiate_session` returns ESP_OK; the current scaffold has no `set_config(Config::Station(...))` and no scan/connect, so a hardware run today would almost certainly return `WifiError::Failed` or `InvalidArguments`. That's fine for the spike — Milestone 1 wires the STA bring-up.
+- The `WIFI_FEATURE_CAPS` static is read once by the IDF driver during init. Because we're now compiling the FTM bits into the cap mask, we should keep an eye on whether `esp-wifi-sys-esp32c5` actually links the FTM symbols in its precompiled libs — if those libs ship without FTM support, `esp_wifi_ftm_initiate_session` will be a stub or a linker error in `--release`. Worth verifying on bench.
+- Per-bump cost of the vendored fork: roughly two hunks plus one new method. Trivial to re-apply manually, easy to convert to a patch series if we open an upstream PR.
 
-| Surface | Status |
-|---|---|
-| `FineTimingMeasurementReport`, `FineTimingMeasurementReportEntry`, `FineTimingMeasurementReportInfo` (with `dist_est`, `rtt`, `t1..t4`) | **Exposed** (event-receive side wired) |
-| `WIFI_FTM_INITIATOR` / `WIFI_FTM_RESPONDER` feature flags | **Commented out** at `src/wifi/internal.rs:249-250` |
-| `ftm_responder` on `AccessPointConfig` | **Hard-coded to `false`** in the AP config builder |
-| Public function to start an FTM session (initiator) | **NOT EXPOSED** — no `ftm_initiate`, `start_ftm`, `wifi_ftm_initiator_cfg`, or equivalent anywhere |
-
-**Conclusion:** FTM initiator API is **not yet available** in the safe `esp-radio` surface — this is a crate-wide gap, *not* an ESP32-C5 limitation. Wi-Fi support for c5 itself is solid (`cfg(esp32c5)` gating throughout `wifi/`, `ble/`, `ieee802154/`).
-
-Left a `// TODO: FTM initiator API missing in esp-radio 0.18.0` comment at the call site in `src/main.rs` with pointers to the upstream evidence.
-
-### Deliberate deviations from task spec
-1. **Init signature.** The task's `main.rs` template mirrors the *old* `esp-wifi` pattern (`Rng::new(peripherals.RNG)` + `TimerGroup`). The current `esp-radio 0.18` API does **not** take an RNG — instead it requires `esp-rtos` to be running first, then `esp_radio::wifi::new(peripherals.WIFI, ControllerConfig)`. I followed the migration guide (`MIGRATING-0.17.0.md`) and used the correct path; the `Rng` import was dropped.
-2. **Added `esp-rtos = "0.3.0"`** to `Cargo.toml` as a hard runtime dep — `esp-radio 0.18` will not function without an active scheduler.
-3. **Enabled `unstable` feature on `esp-radio`** (already on `esp-hal`); required by the docs because subscription / event APIs are gated behind it.
-
-### Issues / What needs review
-- **FTM still cannot be triggered** from `esp-radio` 0.18.0. We can either (a) watch upstream until an initiator API is published, or (b) drop to `esp-wifi-sys-esp32c5` and call `esp_wifi_ftm_initiate_session` via `unsafe extern "C"`. Architect's call — flagged for the next planning round.
-- Init path is **compile-verified only**; no real hardware has been booted. The `wifi::new` call may still fail at runtime if `esp-rtos` isn't fully wired (e.g. coex/PHY init prerequisites). Needs HITL verification.
-- `rust-toolchain.toml` is now `stable` but I didn't pin a specific version (e.g. `1.88.0`). If reproducibility across machines becomes a concern, lock to an exact version.
-- `cargo check` for the *workspace* succeeded, but `cargo build --release` was not exercised end-to-end (only `check`). Worth running before flashing to surface any link-time issues.
+### Follow-ups for the Architect
+1. **Upstream the API?** The change is small and obviously useful (FTM events are already wired on the receive side). Worth filing an issue/PR at esp-rs/esp-hal proposing this as the canonical initiator entry point so we can drop the fork.
+2. **Hardware spike (Milestone 1, prerequisite):** STA bring-up + `wait_for_event(FineTimingMeasurementReport)` to actually round-trip an FTM session against a known responder.
+3. **`esp_wifi_ftm_end_session` / `esp_wifi_ftm_resp_set_offset`** are bound but unused. Likely belong as `WifiController::end_ftm` and `AccessPointConfig::with_ftm_responder_offset_cm` whenever we tackle the responder path — flagging for the same PR.

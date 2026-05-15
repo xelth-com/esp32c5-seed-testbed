@@ -17,3 +17,9 @@ esp-rtos      = { version = "0.3.0",  features = ["esp32c5", "esp-radio", "esp-a
 [profile.release]
 opt-level = "s"
 lto = "fat"
+
+# Route esp-radio to our vendored copy so we can expose the FTM initiator
+# API that upstream 0.18.0 has not yet wired up. See vendor/esp-radio/CHANGELOG.md
+# for the original release notes; our local patches are documented in TECH_DEBT.md.
+[patch.crates-io]
+esp-radio = { path = "vendor/esp-radio" }
