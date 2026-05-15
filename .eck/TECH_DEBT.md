@@ -1,7 +1,0 @@
-# Technical Debt & Risks
-
-- **Vendored `esp-radio` fork (debt):** `Cargo.toml` redirects `esp-radio` to `vendor/esp-radio/` via `[patch.crates-io]` so we can expose an FTM initiator API. Our local diff is small — uncommenting `WIFI_FTM_INITIATOR`/`WIFI_FTM_RESPONDER` in `vendor/esp-radio/src/wifi/internal.rs:247-258` and adding `WifiController::initiate_ftm` in `vendor/esp-radio/src/wifi/mod.rs:2335` — but it makes us responsible for re-applying or upstreaming on each `esp-radio` bump. Plan: file the API upstream and drop the fork once it lands.
-- **`esp-radio` requires a scheduler:** Wi-Fi/BT drivers spawn internal tasks and `esp-radio 0.18` mandates that `esp-rtos` (or another supported scheduler) is started before `esp_radio::wifi::new`. Worth understanding the scheduler's memory/stack footprint as the firmware grows.
-- **API churn risk:** `esp-hal` 1.x removed `esp_hal::prelude` and replaced `#[entry]` with `#[esp_hal::main]`. `esp-radio` 0.17→0.18 also moved most types into submodules and removed `esp_radio::init()`. Until the ecosystem stabilises, pin versions tightly.
-- **FTM API is compile-verified only:** `WifiController::initiate_ftm` builds cleanly but has not been exercised on real hardware. The IDF call requires the controller to be started in STA mode with a connection to (or scan-result for) the responder — none of that is set up yet. Real-bench validation belongs to Milestone 1.
-- **Testing:** No Hardware-in-the-Loop (HITL) tests or CI pipelines exist yet.
