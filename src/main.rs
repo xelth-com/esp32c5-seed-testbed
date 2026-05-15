@@ -20,6 +20,9 @@ use esp_radio::wifi::{
 };
 use static_cell::StaticCell;
 
+// IDF bootloader expects an app descriptor in the binary; this macro emits it.
+esp_bootloader_esp_idf::esp_app_desc!();
+
 /// Role assignment for an ESP32-C5 RTLS node.
 ///
 /// We derive the role from the parity of the last MAC byte so a pair of
@@ -114,12 +117,17 @@ fn main() -> ! {
     let mac_addr = efuse::base_mac_address();
     let mac = mac_addr.as_bytes();
     println!("Device MAC: {:02X?}", mac);
-    let role = if mac[5] % 2 == 0 {
+    // Predicate hand-tuned for our specific pair of dev boards: both have
+    // mac[5] even, so the original `mac[5] % 2` rule fails to split them.
+    // mac[4] bit 1 differs (0xee → 1, 0xb0 → 0), giving us one of each role.
+    // This is a placeholder; production assignment will be a build-time flag
+    // or a baked-in anchor-MAC table.
+    let role = if (mac[4] & 0x02) != 0 {
         NodeRole::Anchor
     } else {
         NodeRole::Tracker
     };
-    println!("Role (parity-derived): {:?}", role);
+    println!("Role (mac[4] bit 1): {:?}", role);
 
     // Start the preemptive scheduler before bringing up the radio.
     let timg0 = TimerGroup::new(peripherals.TIMG0);
